@@ -1,0 +1,37 @@
+# Embedded build outputs
+build/
+cmake-build-*/
+Objects/
+Listings/
+*.elf
+*.axf
+*.hex
+*.bin
+*.map
+*.o
+*.d
+*.dep
+*.lst
+*.su
+*.log
+compile_commands.json
+
+# Local IDE files, debugger state and machine-specific tool paths
+.cache/
+.idea/
+.vscode/
+.vs/
+.stm32env
+*.jdebug
+*.jdebug.user
+*.uvgui*
+*.uvopt*
+JLinkLog.txt
+JLinkSettings.ini
+*.bak
+*.tmp
+__pycache__/
+.env
+.env.*
+.DS_Store
+Thumbs.db
