@@ -52,7 +52,27 @@ extern FDCAN_HandleTypeDef hfdcan1, hfdcan2, hfdcan3;
 
 #define HAL_FDCAN_ConfigRxFifoOverwrite(...) ((void)0)
 #define HAL_FDCAN_ConfigGlobalFilter(...) ((void)0)
+#ifdef CHASSIS
 #define HAL_FDCAN_ConfigFilter(h, f) ((void)(f))
+#else
+HAL_StatusTypeDef HAL_FDCAN_ConfigFilter(FDCAN_HandleTypeDef *, FDCAN_FilterTypeDef *);
+extern struct FakeCan3 {
+    uint32_t PSR, ECR, TXBRP, CCCR;
+} fake_can3;
+#define FDCAN3 (&fake_can3)
+#define FDCAN_PSR_LEC_Pos 0u
+#define FDCAN_PSR_LEC 7u
+#define FDCAN_PSR_BO 0x80u
+#define FDCAN_PSR_EP 0x20u
+#define FDCAN_PSR_EW 0x40u
+#define FDCAN_ECR_TEC_Pos 0u
+#define FDCAN_ECR_TEC 0xffu
+#define FDCAN_ECR_REC_Pos 8u
+#define FDCAN_ECR_REC 0x7f00u
+#define FDCAN_ECR_CEL_Pos 16u
+#define FDCAN_ECR_CEL 0xff0000u
+#define FDCAN_CCCR_INIT 1u
+#endif
 #define HAL_FDCAN_Start(...) ((void)0)
 #define HAL_FDCAN_ActivateNotification(h, x, y) ((void)(x))
 

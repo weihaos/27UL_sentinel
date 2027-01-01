@@ -10,6 +10,26 @@
 // @todo: 后续为每个CAN总线单独添加一个can_instance指针数组,提高回调查找的性能
 static CANInstance *can_instance[CAN_MX_REGISTER_CNT] = {NULL};
 static uint8_t idx; // 全局CAN实例索引,每次有新的模块注册会自增
+#ifdef FDCAN
+volatile Can3Diagnostics can3_diagnostics;
+Can3ControllerState CAN3ReadFaultState(void)
+{
+    /* Do not poll these in the ISR. Reading PSR/ECR consumes LEC/CEL history. */
+    const uint32_t psr = FDCAN3->PSR;
+    const uint32_t ecr = FDCAN3->ECR;
+    return (Can3ControllerState){
+        .tx_pending = FDCAN3->TXBRP,
+        .bus_off = !!(psr & FDCAN_PSR_BO),
+        .error_passive = !!(psr & FDCAN_PSR_EP),
+        .warning = !!(psr & FDCAN_PSR_EW),
+        .last_error = (psr & FDCAN_PSR_LEC) >> FDCAN_PSR_LEC_Pos,
+        .tx_errors = (ecr & FDCAN_ECR_TEC) >> FDCAN_ECR_TEC_Pos,
+        .rx_errors = (ecr & FDCAN_ECR_REC) >> FDCAN_ECR_REC_Pos,
+        .error_log = (ecr & FDCAN_ECR_CEL) >> FDCAN_ECR_CEL_Pos,
+        .init = !!(FDCAN3->CCCR & FDCAN_CCCR_INIT)
+    };
+}
+#endif
 
 /* ----------------two static function called by CANRegister()-------------------- */
 
@@ -30,19 +50,11 @@ static uint8_t idx; // 全局CAN实例索引,每次有新的模块注册会自�
  *
  * @param _instance can instance owned by specific module
  */
-static void CANAddFilter(CANInstance *_instance)
+static uint8_t CANAddFilter(CANInstance *_instance)
 {
 
 #ifdef FDCAN
 	static uint8_t can1_filter_idx = 0, can2_filter_idx = 0 , can3_filter_idx = 0;
-	//检查是否超出过滤器设定数量上限
-	if(can1_filter_idx > hfdcan1.Init.StdFiltersNbr || can2_filter_idx>hfdcan2.Init.StdFiltersNbr || can3_filter_idx > hfdcan3.Init.StdFiltersNbr)
-	{
-		while(1)
-		{
-			//报错
-		}
-	}
 	uint8_t *filter_idx_p;
 
 	if(_instance->can_handle==&hfdcan1)
@@ -58,25 +70,30 @@ static void CANAddFilter(CANInstance *_instance)
 		filter_idx_p=&can3_filter_idx;
 	}
 	else
-	{
-		while(1)
-		{
-			//报错
-		}
-	}
+	    return 0;
 
-	FDCAN_FilterTypeDef fdcan_filter_conf;
-	fdcan_filter_conf.FilterIndex=(*filter_idx_p)++;
+	if (*filter_idx_p >= _instance->can_handle->Init.StdFiltersNbr)
+	    return 0;
+
+	FDCAN_FilterTypeDef fdcan_filter_conf = {0};
+	fdcan_filter_conf.FilterIndex = *filter_idx_p;
 	//使用单个ID模式
 	fdcan_filter_conf.FilterType=FDCAN_FILTER_DUAL;
-	fdcan_filter_conf.FilterConfig=(_instance->tx_id & 1) ? FDCAN_FILTER_TO_RXFIFO0 : FDCAN_FILTER_TO_RXFIFO1;//奇数id的模块会被分配到FIFO0,偶数id的模块会被分配到FIFO1
+	/* Both 0x280 and 0x312 are even. Keep board fragments off the LK FIFO. */
+	fdcan_filter_conf.FilterConfig=(_instance->tx_id & 1) ? FDCAN_FILTER_TO_RXFIFO0 : FDCAN_FILTER_TO_RXFIFO1;
+	if (_instance->can_handle == &hfdcan3 && _instance->rx_id == CAN3_LK_RX_ID)
+	    fdcan_filter_conf.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
+	else if (_instance->can_handle == &hfdcan3 && _instance->rx_id == CAN3_LINK_RX_ID)
+	    fdcan_filter_conf.FilterConfig = FDCAN_FILTER_TO_RXFIFO1;
 	fdcan_filter_conf.FilterID1=_instance->rx_id;
 	fdcan_filter_conf.FilterID2=_instance->rx_id;
 	fdcan_filter_conf.IdType=FDCAN_STANDARD_ID;
 	fdcan_filter_conf.IsCalibrationMsg=0;
 	//fdcan_filter_conf.RxBufferIndex=0;
 
-	HAL_FDCAN_ConfigFilter(_instance->can_handle, &fdcan_filter_conf);
+	if (HAL_FDCAN_ConfigFilter(_instance->can_handle, &fdcan_filter_conf) != HAL_OK)
+	    return 0;
+	++*filter_idx_p;
 
 #else
 	CAN_FilterTypeDef can_filter_conf;
@@ -90,9 +107,10 @@ static void CANAddFilter(CANInstance *_instance)
 	can_filter_conf.FilterBank = _instance->can_handle == &hcan1 ? (can1_filter_idx++) : (can2_filter_idx++); // 根据can_handle判断是CAN1还是CAN2,然后自增
 	can_filter_conf.FilterActivation = CAN_FILTER_ENABLE;                                                     // 启用过滤器
 
-	HAL_CAN_ConfigFilter(_instance->can_handle, &can_filter_conf);
+	if (HAL_CAN_ConfigFilter(_instance->can_handle, &can_filter_conf) != HAL_OK)
+	    return 0;
 #endif
-
+	return 1;
 }
 
 /**
@@ -149,6 +167,8 @@ void CANServiceInit()
 
 CANInstance *CANRegister(CAN_Init_Config_s *config)
 {
+    if (!config || !config->can_handle)
+        return NULL;
     if (!idx)
     {
         CANServiceInit(); // 第一次注册,先进行硬件初始化
@@ -175,6 +195,8 @@ CANInstance *CANRegister(CAN_Init_Config_s *config)
     }
 
     CANInstance *instance = (CANInstance *)malloc(sizeof(CANInstance)); // 分配空间
+    if (!instance)
+        return NULL;
     memset(instance, 0, sizeof(CANInstance));                           // 分配的空间未必是0,所以要先清空
     // 进行发送报文的配置
 #ifdef FDCAN
@@ -200,7 +222,10 @@ CANInstance *CANRegister(CAN_Init_Config_s *config)
     instance->can_module_callback = config->can_module_callback;
     instance->id = config->id;
 
-    CANAddFilter(instance);         // 添加CAN过滤器规则
+    if (!CANAddFilter(instance)) {
+        free(instance);
+        return NULL;
+    }
     can_instance[idx++] = instance; // 将实例保存到can_instance中
 
     return instance; // 返回can实例指针
@@ -208,12 +233,35 @@ CANInstance *CANRegister(CAN_Init_Config_s *config)
 
 /* @todo 目前似乎封装过度,应该添加一个指向tx_buff的指针,tx_buff不应该由CAN instance保存 */
 /* 如果让CANinstance保存txbuff,会增加一次复制的开销 */
+#ifdef FDCAN
+/* A successful enqueue is not evidence of a bus acknowledgement. */
+static uint8_t RecordEnqueue(const CANInstance *can, uint8_t ok)
+{
+    if (can->can_handle == &hfdcan3) {
+        if (can->txconf.Identifier == CAN3_LK_TX_ID) {
+            if (ok) can3_diagnostics.lk_queued_ms = HAL_GetTick();
+            else {
+                ++can3_diagnostics.lk_queue_failures;
+                can3_diagnostics.lk_queue_failure_ms = HAL_GetTick();
+            }
+        } else if (!ok && can->txconf.Identifier == CAN3_LINK_TX_ID) {
+            ++can3_diagnostics.link_queue_failures;
+        }
+    }
+    return ok;
+}
+#endif
+
 uint8_t CANTransmit(CANInstance *_instance, float timeout)
 {
     if (!_instance || !_instance->can_handle)
         return 0;
 #ifdef FDCAN
     const uint32_t dlc = _instance->txconf.DataLength;
+    /* Five board fragments share four TX slots with the 1 kHz LK producer.
+     * Only the board link must leave one slot available for the motor. */
+    const uint32_t reserve = _instance->can_handle == &hfdcan3 &&
+                             _instance->txconf.Identifier == CAN3_LINK_TX_ID;
     if (_instance->txconf.FDFormat != FDCAN_CLASSIC_CAN ||
         dlc < FDCAN_DLC_BYTES_1 || dlc > FDCAN_DLC_BYTES_8 || (dlc & 0xffffu))
         return 0;
@@ -224,7 +272,7 @@ uint8_t CANTransmit(CANInstance *_instance, float timeout)
     for (;;)
     {
 #ifdef FDCAN
-        if (HAL_FDCAN_GetTxFifoFreeLevel(_instance->can_handle))
+        if (HAL_FDCAN_GetTxFifoFreeLevel(_instance->can_handle) > reserve)
 #else
         if (HAL_CAN_GetTxMailboxesFreeLevel(_instance->can_handle))
 #endif
@@ -234,18 +282,29 @@ uint8_t CANTransmit(CANInstance *_instance, float timeout)
             const uint32_t mask = __get_PRIMASK();
             __disable_irq();
 #ifdef FDCAN
-            const HAL_StatusTypeDef status = HAL_FDCAN_AddMessageToTxFifoQ(
-                _instance->can_handle, &_instance->txconf, _instance->tx_buff);
+            /* The motor task may have run between polling and taking the lock. */
+            if (!reserve || HAL_FDCAN_GetTxFifoFreeLevel(_instance->can_handle) > reserve) {
+                const HAL_StatusTypeDef status = HAL_FDCAN_AddMessageToTxFifoQ(
+                    _instance->can_handle, &_instance->txconf, _instance->tx_buff);
+                __set_PRIMASK(mask);
+                return RecordEnqueue(_instance, status == HAL_OK);
+            }
+            __set_PRIMASK(mask);
 #else
             const HAL_StatusTypeDef status = HAL_CAN_AddTxMessage(
                 _instance->can_handle, &_instance->txconf, _instance->tx_buff, &_instance->tx_mailbox);
-#endif
             __set_PRIMASK(mask);
             return status == HAL_OK;
+#endif
         }
         if (!((float)(uint32_t)(DWT->CYCCNT - start) < budget))
-            return 0;
+            break;
     }
+#ifdef FDCAN
+    return RecordEnqueue(_instance, 0);
+#else
+    return 0;
+#endif
 }
 
 void CANSetDLC(CANInstance *_instance, uint8_t length)
@@ -281,14 +340,32 @@ static void FDCANFIFOxCallback(FDCAN_HandleTypeDef *_hfdcan, uint32_t fifox)
     const uint32_t pending = HAL_FDCAN_GetRxFifoFillLevel(_hfdcan, fifox);
     for (uint32_t n = 0; n < pending; ++n)
     {
-        if (HAL_FDCAN_GetRxMessage(_hfdcan, fifox, &header, payload) != HAL_OK)
+        if (HAL_FDCAN_GetRxMessage(_hfdcan, fifox, &header, payload) != HAL_OK) {
+            if (_hfdcan == &hfdcan3) ++can3_diagnostics.rx_read_failures;
             break;
+        }
         if (header.IdType != FDCAN_STANDARD_ID || header.RxFrameType != FDCAN_DATA_FRAME ||
             header.FDFormat != FDCAN_CLASSIC_CAN || header.DataLength < FDCAN_DLC_BYTES_1 ||
             header.DataLength > FDCAN_DLC_BYTES_8 || (header.DataLength & 0xffffu))
             continue;
 
         const uint8_t length = (uint8_t)(header.DataLength >> 16);
+        if (_hfdcan == &hfdcan3) {
+            if (header.Identifier == CAN3_LK_RX_ID) {
+                if (length != 8u) {
+                    ++can3_diagnostics.lk_bad_dlc;
+                    continue;
+                }
+                const uint32_t now = HAL_GetTick();
+                const uint32_t gap = now - can3_diagnostics.lk_rx_ms;
+                if (can3_diagnostics.lk_rx_count && gap > can3_diagnostics.lk_max_gap_ms)
+                    can3_diagnostics.lk_max_gap_ms = gap;
+                can3_diagnostics.lk_rx_ms = now;
+                ++can3_diagnostics.lk_rx_count;
+            } else if (header.Identifier == CAN3_LINK_RX_ID) {
+                can3_diagnostics.link_rx_ms = HAL_GetTick();
+            }
+        }
         for (size_t i = 0; i < idx; ++i)
         {
             CANInstance *dest = can_instance[i];
@@ -308,10 +385,8 @@ static void FDCANFIFOxCallback(FDCAN_HandleTypeDef *_hfdcan, uint32_t fifox)
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 {
 	/* 检查Rx FIFO 0中是否有消息丢失 */
-	if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != 0)
-	{
-		//报错
-	}
+	if (hfdcan == &hfdcan3 && (RxFifo0ITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST))
+	    ++can3_diagnostics.fifo0_lost;
 	/* 检查是否有新消息写入Rx FIFO 0或到达一定阈值 */
 	if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE)||(RxFifo0ITs & FDCAN_IT_RX_FIFO0_FULL)||(RxFifo0ITs & FDCAN_IT_RX_FIFO0_WATERMARK))
 	{
@@ -321,10 +396,8 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 void HAL_FDCAN_RxFifo1Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo1ITs)
 {
 	/* 检查Rx FIFO 1中是否有消息丢失 */
-	if ((RxFifo1ITs & FDCAN_IT_RX_FIFO1_MESSAGE_LOST) != 0)
-	{
-		//报错
-	}
+	if (hfdcan == &hfdcan3 && (RxFifo1ITs & FDCAN_IT_RX_FIFO1_MESSAGE_LOST))
+	    ++can3_diagnostics.fifo1_lost;
 	/* 检查是否有新消息写入Rx FIFO 1或到达一定阈值 */
 	if ((RxFifo1ITs & FDCAN_IT_RX_FIFO1_NEW_MESSAGE)||(RxFifo1ITs & FDCAN_IT_RX_FIFO1_FULL)||(RxFifo1ITs & FDCAN_IT_RX_FIFO1_WATERMARK))
 	{

@@ -31,8 +31,9 @@ static void LKMotorDecode(CANInstance *_instance)
 
     measure->angle_single_round = ECD_ANGLE_COEF_LK * measure->ecd;
 
+    measure->speed_raw_dps = (int16_t)(((uint16_t)rx_buff[5] << 8) | rx_buff[4]);
     measure->speed_rads = (1 - LK_SPEED_SMOOTH_COEF) * measure->speed_rads +
-                          DEGREE_2_RAD * LK_SPEED_SMOOTH_COEF * (float)((int16_t)(rx_buff[5] << 8 | rx_buff[4]));
+                          DEGREE_2_RAD * LK_SPEED_SMOOTH_COEF * (float)measure->speed_raw_dps;
 
     measure->real_current = (1 - LK_CURRENT_SMOOTH_COEF) * measure->real_current +
                             LK_CURRENT_SMOOTH_COEF * (float)((int16_t)(rx_buff[3] << 8 | rx_buff[2]));
@@ -74,6 +75,7 @@ LKMotorInstance *LKMotorInit(Motor_Init_Config_s *config)
         return NULL;
 
     motor->motor_settings = config->controller_setting_init_config;
+    motor->output_limit = I_MAX;
     PIDInit(&motor->current_PID, &config->controller_param_init_config.current_PID);
     PIDInit(&motor->speed_PID, &config->controller_param_init_config.speed_PID);
     PIDInit(&motor->angle_PID, &config->controller_param_init_config.angle_PID);
@@ -129,7 +131,7 @@ void LKMotorControl(void)
             .speed_ff = motor->speed_feedforward_ptr,
             .current_ff = motor->current_feedforward_ptr,
             .measured_current = motor->measure.real_current,
-            .gimbal_limit = I_MAX,
+            .gimbal_limit = motor->output_limit,
         };
         int16_t set = MotorLoopStep(&motor->guard, setting, &loop, motor->pid_ref,
                                     motor->stop_flag == MOTOR_ENALBED && LKMotorIsOnline(motor));
@@ -162,8 +164,18 @@ void LKMotorEnable(LKMotorInstance *motor)
 
 void LKMotorSetRef(LKMotorInstance *motor, float ref)
 {
+    LKMotorSetRefLimited(motor, ref, I_MAX);
+}
+
+void LKMotorSetRefLimited(LKMotorInstance *motor, float ref, float limit)
+{
     if (!motor)
         return;
+    if (!isfinite(ref) || !(limit > 0 && limit <= I_MAX)) {
+        LKMotorStop(motor);
+        return;
+    }
+    motor->output_limit = limit;
     motor->pid_ref = ref;
     MotorReferenceReceived(&motor->guard, ref);
 }

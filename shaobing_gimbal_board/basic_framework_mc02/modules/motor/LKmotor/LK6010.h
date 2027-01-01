@@ -11,23 +11,27 @@
 
 #define LK_MOTOR_MX_CNT 4 // 最多允许4个LK电机使用多电机指令,挂载在一条总线上
 
-#define I_MIN -2000
+/* LK CAN V2.3 0x280 iqControl: signed +/-2000 = +/-32 A.
+ * A1 replies use a different scale for measured iq. */
 #define I_MAX 2000
+#define I_MIN (-I_MAX)
+#define LK_IQ_CMD_MAX_MA 32000
+#define LK_IQ_CMD_MA_PER_RAW (LK_IQ_CMD_MAX_MA / I_MAX)
+#define LK_IQ_CMD_FROM_MA(ma) ((ma) / LK_IQ_CMD_MA_PER_RAW)
 #define LK_CURRENT_SMOOTH_COEF 0.95f
 #define LK_SPEED_SMOOTH_COEF 0.9f
 #define LK_FEEDBACK_TIMEOUT_MS 50u
-#define REDUCTION_RATIO_DRIVEN 1
 #define ECD_ANGLE_COEF_LK (360.0f / 65536.0f)
 #define ECD_PI_COEF_LK (2.0f*PI/65536.0f)
-#define CURRENT_TORQUE_COEF_LK 0.003645f // 电流设定值转换成扭矩的系数,算出来的设定值除以这个系数就是扭矩值
 
 typedef struct // 6010
 {
     uint16_t last_ecd;        // 上一次读取的编码器值
     uint16_t ecd;             // 当前编码器值
     float angle_single_round; // 单圈角度
-    float speed_rads;         // speed rad/s
-    int16_t real_current;     // 实际电流
+    float speed_rads;         // 电机端滤波速度，rad/s，保留原协议方向和比例
+    int16_t speed_raw_dps;    // 回复 DATA[4:5]，有符号原始速度，1 dps/LSB
+    int16_t real_current;     // 滤波后的反馈 iq 原始码，0xA1 的 ±2048 对应 ±33 A
     uint8_t temperature;      // 温度,C°
 
     float total_angle;   // 总角度
@@ -51,6 +55,7 @@ typedef struct
     PIDInstance speed_PID;
     PIDInstance angle_PID;
     float pid_ref;
+    float output_limit; /* CAN raw units, set together with the reference */
 
     volatile Motor_Working_Type_e stop_flag;
     MotorGuard guard;
@@ -86,6 +91,7 @@ LKMotorInstance *LKMotorInit(Motor_Init_Config_s *config);
  * @param ref 设定值
  */
 void LKMotorSetRef(LKMotorInstance *motor, float ref);
+void LKMotorSetRefLimited(LKMotorInstance *motor, float ref, float limit);
 
 /**
  * @brief 为所有LK电机计算pid/反转/模式控制,并通过bspcan发送电流值(发送CAN报文)

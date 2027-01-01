@@ -24,6 +24,26 @@
 #define MX_CAN_FILTER_CNT (3 * 14) // 最多可以使用的CAN过滤器数量,目前远不会用到这么多
 #define DEVICE_CAN_CNT 3           //H723VG有3个FDCAN
 
+/* CAN3 is shared by LK #2 and the two-board link on the gimbal board. */
+#define CAN3_LK_RX_ID     0x142u
+#define CAN3_LK_TX_ID     0x280u
+#define CAN3_LINK_RX_ID   0x311u
+#define CAN3_LINK_TX_ID   0x312u
+typedef struct {
+    uint32_t lk_rx_ms, lk_rx_count, lk_max_gap_ms, lk_bad_dlc;
+    uint32_t lk_queued_ms, lk_queue_failures, lk_queue_failure_ms;
+    uint32_t link_rx_ms, link_queue_failures;
+    uint32_t fifo0_lost, fifo1_lost, rx_read_failures;
+} Can3Diagnostics;
+extern volatile Can3Diagnostics can3_diagnostics;
+/* Read once when LK feedback fails. PSR/ECR also hold read-to-clear history. */
+typedef struct {
+    uint32_t tx_pending;
+    uint8_t bus_off, error_passive, warning, last_error;
+    uint8_t tx_errors, rx_errors, error_log, init;
+} Can3ControllerState;
+Can3ControllerState CAN3ReadFaultState(void);
+
 #endif
 #ifdef BXCAN
 #include "can.h"

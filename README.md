@@ -9,6 +9,8 @@
 
 ## 构建
 
+用 CLion 打开根目录的 `CMakeLists.txt`，可一次构建双板。详见 [CLion、CMake + Ninja 和 DAPLink 配置](CLION.md)。也可以沿用下方的 Makefile 构建方式。
+
 工具链为 Arm GNU Toolchain 13.3.1 和 GNU Make。确保 `arm-none-eabi-gcc` 和 `mingw32-make` 在 PATH 中。在仓库根目录使用 PowerShell 执行以下命令。
 
 ```powershell
@@ -30,7 +32,9 @@ mingw32-make -C shaobing_chassis_board/basic_framework_mc02 -j4 all
 
 ## 联调前检查
 
-[标定参数](shaobing_gimbal_board/basic_framework_mc02/application/gimbal/gimbal_calibration.h) 中的 Pitch 重力补偿取自模型初值。请先核实实际零位、安装方向、机械行程、配平和散热。上板两路 GM6020 使用电压控制，±25000 为 CAN 电压指令范围。视觉默认接收连续绝对航向角，模式 0 默认按无目标处理。
+[标定参数](shaobing_gimbal_board/basic_framework_mc02/application/gimbal/gimbal_calibration.h) 中的 Pitch 重力补偿按本车调试数据设置。请先核实实际零位、安装方向、机械行程、配平和散热。上板两路 GM6020 使用电压控制，±25000 为 CAN 电压指令范围。
+
+首次确认大 Yaw 对齐后锁存世界零点，保留小 Yaw 实际偏角。视觉收发统一使用世界绝对角，电控上报连续航向角。模式 0 默认按无目标处理。详见[大轴回零、松杆回中与双轴联调说明](shaobing_gimbal_board/basic_framework_mc02/tests/control/YAW_HOME.md)。
 
 ## 框架与许可
 

@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-typedef enum { CMD_STOP, CMD_MANUAL, CMD_VISION } CommandSource;
+typedef enum { CMD_STOP, CMD_MANUAL, CMD_VISION, CMD_YAW_HOME } CommandSource;
 
 typedef struct {
     CommandSource source;

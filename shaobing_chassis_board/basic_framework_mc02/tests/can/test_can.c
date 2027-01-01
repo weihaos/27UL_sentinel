@@ -24,6 +24,20 @@ static uint8_t data[64];
 static unsigned rx_ms;
 static unsigned channel_count;
 static CANCommInstance *channels[TEST_BATCH];
+#ifndef CHASSIS
+static unsigned can3_slots, raced, motor_deliveries, link_deliveries;
+static unsigned filter_fail;
+struct FakeCan3 fake_can3;
+static uint32_t motor_fifo = 99, link_fifo = 99;
+HAL_StatusTypeDef HAL_FDCAN_ConfigFilter(FDCAN_HandleTypeDef *bus, FDCAN_FilterTypeDef *filter)
+{
+    assert(bus == &hfdcan3 && filter->FilterIndex < FILTER_COUNT);
+    if (filter_fail) return HAL_ERROR;
+    if (filter->FilterID1 == CAN3_LK_RX_ID) motor_fifo = filter->FilterConfig;
+    if (filter->FilterID1 == CAN3_LINK_RX_ID) link_fifo = filter->FilterConfig;
+    return HAL_OK;
+}
+#endif
 
 uint32_t HAL_GetTick(void) { return tick; }
 uint32_t __get_PRIMASK(void) { return mask; }
@@ -37,9 +51,20 @@ void __set_PRIMASK(uint32_t saved)
 /* Simulate 100 us per poll. Never allow the sender to mask the wait loop. */
 uint32_t HAL_FDCAN_GetTxFifoFreeLevel(FDCAN_HandleTypeDef *bus)
 {
+#ifndef CHASSIS
+    if (can3_slots && mask) {
+        /* Single locked recheck. A preempting motor enqueue took one slot. */
+        assert(bus == &hfdcan3 && can3_slots >= 2);
+        if (raced) { --can3_slots; raced = 0; }
+        return can3_slots;
+    }
+#endif
     assert(bus == &hfdcan3 && mask == mask_expected);
     DWT->CYCCNT += 48000;
     ++free_calls;
+#ifndef CHASSIS
+    if (can3_slots) return can3_slots;
+#endif
     return !busy;
 }
 
@@ -303,6 +328,77 @@ static void test_interrupted_packet(unsigned n)
     }
 }
 
+#ifndef CHASSIS
+static void capture_can3(CANInstance *can)
+{
+    if (can->rx_id == CAN3_LK_RX_ID) {
+        assert(can->rx_len == 8);
+        ++motor_deliveries;
+    } else {
+        assert(can->rx_id == CAN3_LINK_RX_ID);
+        ++link_deliveries;
+    }
+}
+
+static void test_can3_sharing(void)
+{
+    reset_case();
+    CANCommInstance route = {0};
+    filter_fail = 1;
+    assert(!CANRegister(&(CAN_Init_Config_s){.can_handle = &hfdcan3, .rx_id = CAN3_LK_RX_ID}));
+    filter_fail = 0;
+    CANInstance *lk = CANRegister(&(CAN_Init_Config_s){
+        .can_handle = &hfdcan3, .tx_id = CAN3_LK_TX_ID, .rx_id = CAN3_LK_RX_ID,
+        .can_module_callback = capture_can3});
+    CANInstance *link = CANRegister(&(CAN_Init_Config_s){
+        .can_handle = &hfdcan3, .tx_id = CAN3_LINK_TX_ID, .rx_id = CAN3_LINK_RX_ID,
+        .can_module_callback = capture_can3});
+    assert(lk && link && motor_fifo == FDCAN_FILTER_TO_RXFIFO0 && link_fifo == FDCAN_FILTER_TO_RXFIFO1);
+    assert(!CANRegister(&(CAN_Init_Config_s){.can_handle = &hfdcan3, .rx_id = 0x100u}));
+    fake_can3 = (struct FakeCan3){.PSR = 0xc3u, .ECR = 0x4250f1u, .TXBRP = 0xdu, .CCCR = 1};
+    const Can3ControllerState state = CAN3ReadFaultState();
+    assert(state.bus_off && state.warning && !state.error_passive && state.last_error == 3);
+    assert(state.tx_errors == 241 && state.rx_errors == 80 && state.error_log == 66);
+    assert(state.init && state.tx_pending == 13);
+    channel = &route;
+    route.can_ins = link;
+    can3_slots = 1;
+    assert(!CANTransmit(link, 1) && !attempts && !mask);
+    can3_slots = 2;
+    raced = 1;
+    assert(!CANTransmit(link, 1) && !attempts && !mask && !raced);
+    assert(can3_diagnostics.link_queue_failures == 2);
+    route.can_ins = lk;
+    assert(CANTransmit(lk, 0.2f) && attempts == 1);
+    assert(can3_diagnostics.lk_queued_ms == tick);
+    tick = UINT32_MAX - 5;
+    HAL_FDCAN_RxFifo0Callback(&hfdcan3, FDCAN_IT_RX_FIFO0_NEW_MESSAGE);
+    assert(motor_deliveries == 1 && can3_diagnostics.lk_rx_count == 1);
+    CANSetDLC(lk, 7);
+    assert(CANTransmit(lk, 0.2f));
+    HAL_FDCAN_RxFifo0Callback(&hfdcan3, FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST);
+    assert(can3_diagnostics.lk_bad_dlc == 1 && can3_diagnostics.fifo0_lost == 1);
+    assert(motor_deliveries == 1);
+    tick = 44;
+    CANSetDLC(lk, 8);
+    assert(CANTransmit(lk, 0.2f));
+    HAL_FDCAN_RxFifo0Callback(&hfdcan3, FDCAN_IT_RX_FIFO0_NEW_MESSAGE);
+    assert(motor_deliveries == 2 && can3_diagnostics.lk_max_gap_ms == 50);
+    fail_at = attempts + 1;
+    assert(!CANTransmit(lk, 0.2f) && can3_diagnostics.lk_queue_failures == 1);
+    assert(can3_diagnostics.lk_queue_failure_ms == tick && !mask);
+    can3_slots = 2;
+    route.can_ins = link;
+    assert(CANTransmit(link, 1) && !mask);
+    HAL_FDCAN_RxFifo1Callback(&hfdcan3, FDCAN_IT_RX_FIFO1_NEW_MESSAGE | FDCAN_IT_RX_FIFO1_MESSAGE_LOST);
+    assert(link_deliveries == 1 && can3_diagnostics.fifo1_lost == 1);
+    assert(can3_diagnostics.link_rx_ms == tick && can3_diagnostics.lk_rx_ms == tick - 1);
+    free(lk);
+    free(link);
+    channel = NULL;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     CANComm_Init_Config_s bad = {.send_data_len = CAN_COMM_MAX_BUFFSIZE + 1};
@@ -327,6 +423,9 @@ int main(int argc, char **argv)
         }
         test_interrupted_packet(n);
     }
+#ifndef CHASSIS
+    if (first == 1) test_can3_sharing();
+#endif
     for (unsigned i = 0; i < channel_count; i++) {
         free(channels[i]->can_ins);
         free(channels[i]);

@@ -1,8 +1,10 @@
 #include "robot_cmd.h"
 #include "robot_def.h"
 #include "command_guard.h"
+#include "yaw_home.h"
 #include "shoot.h"
 #include "gimbal_calibration.h"
+#include "gimbal.h"
 #include "message_center.h"
 #include "can_comm.h"
 #include "remote_control.h"
@@ -32,11 +34,60 @@ static Gimbal_Upload_Data_s gimbal_fetch_data;
 static Shoot_Ctrl_Cmd_s shoot_cmd_send;
 
 static CommandGuard guard;
+static YawHome yaw_home;
 static YawPitchState plan;
 static YawPitchTarget target;
+/* Only the vision interface uses this origin. The planner, IMU and LK
+ * controller stay in the same continuous IMU coordinates for the whole run. */
+static struct {
+    float origin_deg, yaw_deg;
+    uint8_t ready;
+} yaw_world;
+static uint8_t vision_feedback_ready;
 static uint32_t previous_cycle, last_aim_seq;
 static float transition_time;
 static uint8_t clock_started, manual_yaw_active;
+
+/* Keep the first failing cycle after RUN for inspection even if inputs recover. */
+static volatile struct {
+    uint32_t tick_ms;
+    CommandSource source;
+    uint8_t rc_ok, feedback_ok, feedback_faults, commit_failed;
+    float dt;
+    YawHomeFault home_fault;
+} last_control_stop;
+
+#ifdef GIMBAL_BOARD
+/* Keep a CAN3 failure even when a later unrelated stop replaces last_control_stop. */
+static volatile struct {
+    Can3Diagnostics bus;
+    Can3ControllerState controller;
+    uint32_t tick_ms;
+} last_can3_stop;
+#endif
+
+static void RecordStop(CommandSource source, uint8_t rc_ok, uint8_t feedback_ok,
+                       uint8_t commit_failed, float dt)
+{
+    last_control_stop.source = source;
+    last_control_stop.rc_ok = rc_ok;
+    last_control_stop.feedback_ok = feedback_ok;
+    last_control_stop.feedback_faults = GimbalFeedbackFaults();
+    last_control_stop.commit_failed = commit_failed;
+    last_control_stop.dt = dt;
+    last_control_stop.home_fault = yaw_home.fault;
+    last_control_stop.tick_ms = HAL_GetTick();
+#ifdef GIMBAL_BOARD
+    if (last_control_stop.feedback_faults & GIMBAL_FAULT_LK) {
+        const uint32_t mask = __get_PRIMASK();
+        __disable_irq();
+        last_can3_stop.bus = can3_diagnostics;
+        last_can3_stop.tick_ms = HAL_GetTick();
+        __set_PRIMASK(mask);
+        last_can3_stop.controller = CAN3ReadFaultState();
+    }
+#endif
+}
 
 void RobotCMDInit(void)
 {
@@ -47,7 +98,7 @@ void RobotCMDInit(void)
     shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
 #ifdef GIMBAL_BOARD
     CANComm_Init_Config_s conf = {
-        .can_config = { .can_handle = &hcan3, .tx_id = 0x312, .rx_id = 0x311 },
+        .can_config = { .can_handle = &hcan3, .tx_id = CAN3_LINK_TX_ID, .rx_id = CAN3_LINK_RX_ID },
         .recv_data_len = sizeof(Chassis_Upload_Data_s),
         .send_data_len = sizeof(Chassis_Ctrl_Cmd_s)
     };
@@ -56,6 +107,9 @@ void RobotCMDInit(void)
     chassis_cmd_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
 #endif
     guard = (CommandGuard){0};
+    yaw_home = (YawHome){0};
+    yaw_world.ready = vision_feedback_ready = 0;
+    yaw_world.origin_deg = yaw_world.yaw_deg = 0.0f;
     clock_started = 0;
 }
 
@@ -75,11 +129,19 @@ static void ChassisVector(float x, float y, float angle_deg)
 
 static void ManualDrive(const RC_ctrl_t *rc)
 {
+    const float x = 800.0f * stick(rc->rc.rocker_l1, 10);
+    const float y = 800.0f * stick(rc->rc.rocker_l_, 10);
+    if (guard.source == CMD_YAW_HOME) {
+        /* Keep the sticks in the chassis frame while the large yaw axis turns. */
+        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
+        chassis_cmd_send.vx = x;
+        chassis_cmd_send.vy = -y;
+        return;
+    }
     const uint8_t spin = rc->rc.switch_left == 1;
     const float angle = chassis_cmd_send.offset_angle;
     chassis_cmd_send.chassis_mode = spin ? CHASSIS_ROTATE : CHASSIS_FOLLOW_GIMBAL_YAW;
-    ChassisVector(800.0f * stick(rc->rc.rocker_l1, 10), 800.0f * stick(rc->rc.rocker_l_, 10),
-                  spin ? -(angle + 18.0f) : angle);
+    ChassisVector(x, y, spin ? -(angle + 18.0f) : angle);
     chassis_cmd_send.vx = YawPitchClamp(chassis_cmd_send.vx, -800.0f, 800.0f);
     chassis_cmd_send.vy = YawPitchClamp(chassis_cmd_send.vy, -800.0f, 800.0f);
 }
@@ -114,8 +176,11 @@ static uint8_t UpdateGimbal(YawPitchFeedback m, const RC_ctrl_t *rc, const Visio
                             uint32_t seq, CommandSource old_source, uint8_t had_aim, float dt)
 {
     const uint8_t changed = guard.source != old_source;
+    const uint8_t homing = guard.source == CMD_YAW_HOME;
+    const uint8_t handoff = old_source == CMD_YAW_HOME && guard.source == CMD_MANUAL;
+    float pitch_stick = 0.0f;
     YawPitchMode mode = YP_HOLD;
-    if (changed || (had_aim && !guard.aim_live)) {
+    if ((changed && !handoff) || (had_aim && !guard.aim_live)) {
         if (old_source == CMD_STOP) {
             YawPitchReset(&plan, m);
             gimbal_cmd_send.clear_pid = 1;
@@ -133,22 +198,41 @@ static uint8_t UpdateGimbal(YawPitchFeedback m, const RC_ctrl_t *rc, const Visio
         transition_time = fminf(CV_TRANSITION_S, transition_time + dt);
         mode = YP_VISION;
     }
-    if (guard.source == CMD_MANUAL) {
-        if (!changed) {
-            float yaw_stick = stick(rc->rc.rocker_r_, 20);
-            if (yaw_stick != 0.0f) manual_yaw_active = 1;
-            target.yaw -= yaw_stick * YP_YAW_RATE * dt;
-            const float pitch_stick = stick(rc->rc.rocker_r1, 20);
-            /* 端点减速时从当前规划角积分，避免手动目标积累造成回杆延迟。 */
-            if (pitch_stick != 0.0f)
-                target.pitch = ReachablePitchRad(plan.pitch_ref + pitch_stick * YP_PITCH_RATE * dt);
+    if (guard.source == CMD_MANUAL || homing) {
+        /* Anchor one last time at handoff. Preserve the GM targets, including any
+         * tracking error, instead of snapping them back to the measured angles. */
+        if (homing || handoff) {
+            mode = YP_HOME;
+            target.yaw = m.big + plan.small_ref;
         }
-        if (manual_yaw_active) mode = YP_MANUAL;
-        gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+        if (!changed || handoff) {
+            const float yaw_stick = stick(rc->rc.rocker_r_, 20);
+            if (yaw_stick != 0.0f) {
+                if (!homing) {
+                    /* 回中途中重新拨杆时先平滑制动大轴，恢复小轴优先。 */
+                    if (!manual_yaw_active && plan.recenter) YawPitchBeginHold(&plan, m);
+                    if (!handoff) mode = YP_MANUAL;
+                }
+                /* 回正时只记住拨过杆，到位并交接后再接回相对偏角。 */
+                manual_yaw_active = 1;
+                /* 从上拍已下发的总角积分。大轴滞后时不在小轴行程外积压指令。 */
+                const float from = homing || handoff ? target.yaw : plan.yaw_ref;
+                target.yaw = YawPitchClamp(from - yaw_stick * YP_YAW_RATE * dt,
+                                           m.big - YP_SMALL_RANGE, m.big + YP_SMALL_RANGE);
+            } else if ((manual_yaw_active || plan.recenter) && !homing && !handoff) {
+                /* 小幅拨杆也可回中。总角保持不随实测小轴偏差漂移。 */
+                if (manual_yaw_active) target.yaw = plan.yaw_ref;
+                manual_yaw_active = 0;
+                mode = YP_RECENTER;
+            }
+            pitch_stick = stick(rc->rc.rocker_r1, 20);
+        }
+        gimbal_cmd_send.gimbal_mode = homing ? GIMBAL_YAW_HOME : GIMBAL_GYRO_MODE;
     } else {
         if (guard.aim_live && (!had_aim || seq != last_aim_seq)) {
-            /* EC 为绝对输出角（度）。同一帧只锁存一次，不累加视觉误差。 */
-            float yaw = YP_RAD(v->yaw);
+            /* EC yaw is an absolute world direction. Convert it exactly once.
+             * On acquisition choose the turn nearest the measured line of sight. */
+            float yaw = YP_RAD(v->yaw + yaw_world.origin_deg);
 #if VISION_YAW_WRAPPED
             yaw = YawPitchUnwrap(yaw, had_aim ? target.yaw : m.big + m.small);
 #endif
@@ -160,15 +244,23 @@ static uint8_t UpdateGimbal(YawPitchFeedback m, const RC_ctrl_t *rc, const Visio
 
     plan.command_weight = guard.aim_live ? gimbal_cmd_send.tracking_weight : 1.0f;
     YawPitchTarget step = target;
-    step.pitch = PitchApproach(plan.pitch_ref, target.pitch, dt);
+    if (pitch_stick != 0.0f)
+        step.pitch = ReachablePitchRad(plan.pitch_ref + pitch_stick * YP_PITCH_RATE * dt);
+    step.pitch = PitchApproach(plan.pitch_ref, step.pitch, dt);
+    /* 仅拨俯仰杆时 Yaw 可能仍在保持或回中。回正交接和越界恢复不附加速度。 */
+    plan.manual_pitch = guard.source == CMD_MANUAL && !handoff && pitch_stick != 0.0f &&
+                        fabsf(plan.pitch_ref) <= YP_PITCH_RANGE;
     if (!YawPitchStep(&plan, m, step, mode, dt))
         return 0;
+    /* 手动只锁存本拍实际下发的规划角。松杆后不追赶端点减速前的剩余目标，
+     * 也不把负载引起的下垂反馈写回目标。工作区外仍限速返回最近边界。 */
+    if (pitch_stick != 0.0f) target.pitch = ReachablePitchRad(plan.pitch_ref);
 
     /* 大轴首拍即分配最终补角。小轴前馈在限幅时关闭。 */
     gimbal_cmd_send.big_yaw = YP_DEG(plan.big_ref);
     gimbal_cmd_send.small_yaw = SmallMotorDeg(YP_DEG(plan.small_ref));
     gimbal_cmd_send.pitch = PitchMotorDeg(YP_DEG(plan.pitch_ref));
-    gimbal_cmd_send.big_ff_rad_s = plan.big_rate;
+    gimbal_cmd_send.big_ff_rad_s = homing ? YP_RAD(yaw_home.speed_dps) : plan.big_rate;
     gimbal_cmd_send.small_ff_deg_s = YP_DEG(plan.small_ff);
     gimbal_cmd_send.pitch_ff_deg_s = YP_DEG(plan.pitch_track_rate) * PITCH_MOTOR_PER_OUTPUT;
     gimbal_cmd_send.control_dt = dt;
@@ -199,7 +291,7 @@ void RobotCMDTask(void)
     in.right = rc.rc.switch_right;
     in.dial = rc.rc.dial;
     const VisionStatus vs = VisionGetControlSnapshot(&vision);
-    in.aim_valid = vs.target_valid;
+    in.aim_valid = yaw_world.ready && vs.target_valid;
     in.nav_valid = vs.nav_valid;
     in.aim_seq = vs.aim_seq;
     in.nav_seq = vs.nav_seq;
@@ -210,33 +302,51 @@ void RobotCMDTask(void)
 
     const CommandSource old_source = guard.source;
     const uint8_t had_aim = guard.aim_live;
-    CommandGuardStep(&guard, &in);
+    const Gimbal_Upload_Data_s *f = &gimbal_fetch_data;
+    const float offset = in.feedback_ok ?
+        remainderf(f->yaw_motor_single_round_angle - LK_ALIGN_DEG, 360.0f) : NAN;
+    const uint8_t starting = old_source == CMD_STOP || old_source == CMD_YAW_HOME || in.left == 2;
+    const uint8_t sticks_neutral = fabsf((float)rc.rc.rocker_l1) < 10 && fabsf((float)rc.rc.rocker_l_) < 10 &&
+                                   fabsf((float)rc.rc.rocker_r1) < 20 && fabsf((float)rc.rc.rocker_r_) < 20;
+    if (!starting || YawStartStep(&yaw_home, in.rc_ok && in.feedback_ok, in.left, in.right,
+                                  sticks_neutral, fabsf((float)in.dial) < 20, offset,
+                                  fmaxf(fabsf(f->big_yaw_spd), fabsf(f->big_yaw_output_spd)), dt)) {
+        /* Only successful completion of an active, acknowledged home can
+         * transfer to manual. A held switch after a fault cannot do this. */
+        if (old_source == CMD_YAW_HOME && yaw_home.phase == HOME_COMPLETE)
+            guard.armed = 1;
+        CommandGuardStep(&guard, &in);
+    } else {
+        guard = (CommandGuard){.source = yaw_home.phase == HOME_MOVING ? CMD_YAW_HOME : CMD_STOP};
+    }
     if (!ShootFeedbackReady()) guard.shoot_enabled = guard.dial_ready = 0;
 
     /* 先生成明确的停车帧，任何失效分支都不能沿用旧速度或发射状态。 */
     chassis_cmd_send = (Chassis_Ctrl_Cmd_s){0};
     gimbal_cmd_send = (Gimbal_Ctrl_Cmd_s){0};
     shoot_cmd_send = (Shoot_Ctrl_Cmd_s){0};
-    const Gimbal_Upload_Data_s *f = &gimbal_fetch_data;
     YawPitchFeedback m = {
         .big = YP_RAD(f->gimbal_imu_data.YawTotalAngle),
         .small = YP_RAD(f->small_yaw_totalangle - SMALL_ZERO_DEG),
         .pitch = YP_RAD(PitchOutputDeg(f->pitch_totalangle)),
         .big_rate = f->big_yaw_spd
     };
-    if (in.feedback_ok) VisionSet(0, YP_DEG(m.big + m.small), YP_DEG(m.pitch));
+    vision_feedback_ready = in.feedback_ok;
     if (guard.source != CMD_STOP) {
         if (UpdateGimbal(m, &rc, &vision, in.aim_seq, old_source, had_aim, dt)) {
-            chassis_cmd_send.offset_angle = remainderf(f->yaw_motor_single_round_angle - LK_ALIGN_DEG, 360.0f);
+            chassis_cmd_send.offset_angle = offset;
             chassis_cmd_send.gimbal_yaw_spd = m.big_rate;
-            if (guard.source == CMD_MANUAL) ManualDrive(&rc);
-            else NavigationDrive(&vision);
-            UpdateShoot(vs.fire_permitted);
+            if (guard.source == CMD_VISION) NavigationDrive(&vision);
+            else ManualDrive(&rc);
+            if (guard.source != CMD_YAW_HOME) UpdateShoot(vs.fire_permitted);
         } else {
+            if (guard.source == CMD_YAW_HOME) YawHomeAbort(&yaw_home, HOME_INPUT_LOSS);
             guard = (CommandGuard){0};
             gimbal_cmd_send = (Gimbal_Ctrl_Cmd_s){0};
         }
     }
+    if (old_source != CMD_STOP && guard.source == CMD_STOP && (!in.rc_ok || in.left != 2))
+        RecordStop(old_source, in.rc_ok, in.feedback_ok, 0, dt);
     PubPushMessage(gimbal_cmd_pub, &gimbal_cmd_send);
 }
 
@@ -244,12 +354,30 @@ void RobotCMDTask(void)
 void RobotCMDCommit(uint8_t gimbal_ok)
 {
     if (!gimbal_ok) {
+        if (yaw_home.phase == HOME_MOVING || yaw_home.phase == HOME_READY)
+            YawHomeAbort(&yaw_home, HOME_INPUT_LOSS);
+        if (guard.source != CMD_STOP)
+            RecordStop(guard.source, 1, 1, 1, gimbal_cmd_send.control_dt);
         guard = (CommandGuard){0};
         chassis_cmd_send = (Chassis_Ctrl_Cmd_s){0};
         shoot_cmd_send = (Shoot_Ctrl_Cmd_s){0};
         gimbal_cmd_send = (Gimbal_Ctrl_Cmd_s){0};
-    } else {
-        VisionSend();
+    } else if (vision_feedback_ready) {
+        const Gimbal_Upload_Data_s *f = &gimbal_fetch_data;
+        /* Both a completed home and a start already aligned enter a normal
+         * mode through the startup guard. Never latch on a failed commit.
+         * Preserve the actual small-axis offset, including manual motion
+         * during homing. STOP and later homes must not move this origin. */
+        if (!yaw_world.ready && (guard.source == CMD_MANUAL || guard.source == CMD_VISION)) {
+            yaw_world.origin_deg = f->gimbal_imu_data.YawTotalAngle;
+            yaw_world.ready = 1;
+        }
+        if (yaw_world.ready) {
+            yaw_world.yaw_deg = (f->gimbal_imu_data.YawTotalAngle - yaw_world.origin_deg)
+                              + (f->small_yaw_totalangle - SMALL_ZERO_DEG);
+            VisionSet(0, yaw_world.yaw_deg, PitchOutputDeg(f->pitch_totalangle));
+            VisionSend();
+        }
     }
     PubPushMessage(shoot_cmd_pub, &shoot_cmd_send);
 }

@@ -1,4 +1,4 @@
-param([string]$Compiler = 'gcc', [string]$EdgeCsv)
+param([string]$Compiler = 'gcc', [string]$EdgeCsv, [switch]$SkipHomeModel)
 $ErrorActionPreference = 'Stop'
 function Invoke-SentinelTest([string]$Name, [string[]]$Options, [string[]]$Cases) {
     $exe = Join-Path ([IO.Path]::GetTempPath()) ("sentinel-$Name-" + [guid]::NewGuid() + '.exe')
@@ -34,11 +34,12 @@ try {
         'modules/motor/DJImotor/dji_motor.c', 'modules/motor/LKmotor/LK6010.c',
         'modules/algorithm/controller.c')
     $control += $links + @('-Itests/motors/mocks')
+    if ($SkipHomeModel) { $control += '-DSKIP_HOME_MODEL' }
     Invoke-SentinelTest 'control' ($control + 'tests/control/test_control.c')
     $switch = $control + 'tests/control/test_switch.c'
     $edges = @('case,ms,source,live,clear,yaw_goal,yaw_ref,big_ref,big_dps,small_ref,small_ff_dps,pitch_ref,Kbig_per_s,Ksmall_per_s,Kpitch_per_s,pitch_I,big0,big1,small0,small1,pitch0,pitch1')
-    $edges += Invoke-SentinelTest 'switch' $switch @('held','loss','no_fire','race','wrap','clip')
-    $edges += Invoke-SentinelTest 'wrapped' ($switch + '-DVISION_YAW_WRAPPED=1') @('wrap')
+    $edges += Invoke-SentinelTest 'switch' $switch @('held','loss','no_fire','race','world','worldneg','wrap','wrapneg','clip')
+    $edges += Invoke-SentinelTest 'continuous' ($switch + '-DVISION_YAW_WRAPPED=0') @('wrap','clip')
     if ($EdgeCsv) { Set-Content -LiteralPath $EdgeCsv -Encoding Ascii -Value $edges }
     'PASS switching: hold, timeout, reacquisition, mode 0, gap, wrap policies and small-axis clipping'
     Invoke-SentinelTest 'links' ($links + @('tests/links/test_links.c'))

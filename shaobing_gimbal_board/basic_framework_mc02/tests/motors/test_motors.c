@@ -7,6 +7,9 @@
 #include "dji_motor.h"
 
 _Static_assert(GM6020_VOLTAGE_CMD_MAX == 25000 && I_MAX == 2000, "Independent CAN command ranges");
+_Static_assert(LK_IQ_CMD_FROM_MA(-32000) == -2000 && LK_IQ_CMD_FROM_MA(32000) == 2000 &&
+               LK_IQ_CMD_FROM_MA(0) == 0 && LK_IQ_CMD_FROM_MA(16) == 1 &&
+               LK_IQ_CMD_FROM_MA(-16) == -1, "0x280 signed iqControl mapping");
 
 /* Exercise the production CAN callbacks, PID implementation and serializers. */
 FDCAN_HandleTypeDef hfdcan1 = {1}, hfdcan2 = {2}, hfdcan3 = {3};

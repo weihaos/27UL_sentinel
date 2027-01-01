@@ -1,8 +1,39 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../application/chassis/chassis_guard.h"
+#include "../application/chassis/chassis_follow.h"
 
 enum { STOP = 0, ROTATE = 1, NO_FOLLOW = 2, FOLLOW = 3 };
+
+static void test_follow(void)
+{
+    ChassisFollow f = {0};
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (uint32_t i = 0; i < 250; ++i) {
+            float offset = sign * (i % 2 ? 2.38f : 1.99f);
+            assert(!ChassisFollowStep(&f, offset, 1, i * 5));
+        }
+        float start = ChassisFollowStep(&f, sign * 2.6f, 1, UINT32_MAX - 2u);
+        assert(fabsf(start + sign * 2.4f) < 0.001f);
+        assert(ChassisFollowStep(&f, sign * 90, 1, UINT32_MAX - 2u) == start);
+        assert(fabsf(ChassisFollowStep(&f, sign * 90, 1, 2u) + sign * 4.8f) < 0.001f);
+        for (uint32_t t = 7; t <= 402; t += 5) ChassisFollowStep(&f, sign * 90, 1, t);
+        assert(f.dps == -sign * 160);
+        assert(ChassisFollowStep(&f, sign * 5, 1, 407) == -sign * 20);
+        assert(ChassisFollowStep(&f, sign * 2, 1, 412) * sign < 0 && fabsf(f.dps) < 2);
+        assert(!ChassisFollowStep(&f, sign * 1.35f, 1, 417));
+        assert(!ChassisFollowStep(&f, sign * 2.59f, 1, 422));
+        assert(ChassisFollowStep(&f, sign * 30, 1, 427) == start);
+        assert(!ChassisFollowStep(&f, sign * 2, 2, 432)); /* new run */
+        assert(ChassisFollowStep(&f, sign * 30, 2, 437) == start);
+        assert(!ChassisFollowStep(&f, sign * 2, 2, 487)); /* stale */
+        assert(ChassisFollowStep(&f, sign * 30, 2, 492) == start);
+        assert(!ChassisFollowStep(&f, -sign * 2, 2, 497));
+        assert(ChassisFollowStep(&f, sign * 30, 2, 502) == start);
+        assert(!ChassisFollowStep(&f, NAN, 2, 507) && !f.active);
+    }
+    puts("PASS follow: hysteresis, sign, ramp, brake, wrap, timeout and restart");
+}
 
 static void test_motor_feedback(void)
 {
@@ -113,6 +144,7 @@ static void test_invalid_frames(void)
 
 int main(void)
 {
+    test_follow();
     test_motor_feedback();
     test_startup_and_stop();
     test_timeout_and_recovery();

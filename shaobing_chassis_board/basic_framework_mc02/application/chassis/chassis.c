@@ -27,6 +27,7 @@
 #include "lpf.h"
 #include "bsp_usart.h"
 #include "chassis_guard.h"
+#include "chassis_follow.h"
 #include <string.h>
 /* 根据robot_def.h中的macro自动计算的参数 */
 #define HALF_WHEEL_BASE (WHEEL_BASE / 2.0f)     // 半轴距
@@ -991,6 +992,9 @@ void ChassisTask() {
    
 
   // 根据控制模式设定旋转速度
+  static ChassisFollow follow;
+  if (chassis_cmd_recv.chassis_mode != CHASSIS_FOLLOW_GIMBAL_YAW)
+    follow = (ChassisFollow){0};
   switch (chassis_cmd_recv.chassis_mode) {
   case CHASSIS_NO_FOLLOW: // 底盘不旋转,但维持全向机动,一般用于调整云台姿态
       chassis_vx = chassis_cmd_recv.vx;
@@ -1005,24 +1009,9 @@ void ChassisTask() {
       //chassis_vy = chassis_cmd_recv.vx * sin_theta + chassis_cmd_recv.vy * cos_theta;
 //      chassis_cmd_recv.wz=rc_data[TEMP].rc.rocker_l_/660*20;
     break;
-  case CHASSIS_FOLLOW_GIMBAL_YAW: //
-    // 跟随云台,不单独设置pid,以误差角度平方为速度输出
-    chassis_cmd_recv.wz = (-4.0f * chassis_cmd_recv.offset_angle) * DEG_TO_RAD;//-1.5
-/*
-    if(chassis_cmd_recv.wz > 0 && chassis_cmd_recv.wz < 15) 
-    {
-      chassis_cmd_recv.wz += 15;
-    }
-    if(chassis_cmd_recv.wz < 0 && chassis_cmd_recv.wz > -15)
-    {
-      chassis_cmd_recv.wz += -15;
-    }  
-*/
-                         
-    if(chassis_cmd_recv.wz > 160 * DEG_TO_RAD) chassis_cmd_recv.wz = 160 * DEG_TO_RAD;
-    if(chassis_cmd_recv.wz < -160 * DEG_TO_RAD) chassis_cmd_recv.wz = -160 * DEG_TO_RAD;
-    if(chassis_cmd_recv.offset_angle < 2 && chassis_cmd_recv.offset_angle > -(2))
-       chassis_cmd_recv.wz = 0;
+  case CHASSIS_FOLLOW_GIMBAL_YAW:
+    chassis_cmd_recv.wz = ChassisFollowStep(&follow, chassis_cmd_recv.offset_angle,
+                                             run_id, HAL_GetTick()) * DEG_TO_RAD;
     break;
   case CHASSIS_ROTATE: //
     // 自旋,同时保持全向机动;当前wz维持定值,后续增加不规则的变速策略

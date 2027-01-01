@@ -19,6 +19,7 @@ compile_commands.json
 # Local IDE files, debugger state and machine-specific tool paths
 .cache/
 .idea/
+CMakeUserPresets.json
 .vscode/
 .vs/
 .stm32env

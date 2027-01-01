@@ -97,6 +97,7 @@ typedef enum
     GIMBAL_FREE_MODE,      // 云台自由运动模式,即与底盘分离(底盘此时应为NO_FOLLOW)反馈值为电机total_angle;似乎可以改为全部用IMU数据?
     GIMBAL_GYRO_MODE,      // 云台陀螺仪反馈模式,反馈值为陀螺仪pitch,total_yaw_angle,底盘可以为小陀螺和跟随模式
      GIMBAL_AIM_MODE,       // 扫描状态 
+    GIMBAL_YAW_HOME,       // 大轴回正，小轴、Pitch 和底盘平移可手动控制
 } gimbal_mode_e;
 
 //大yaw模式设置
@@ -234,7 +235,9 @@ typedef struct
 
     uint16_t big_yaw_ecd;
 
-    float big_yaw_spd;
+    float big_yaw_spd;          // IMU 世界系角速度，rad/s，速度环反馈
+    float big_yaw_relative_spd; // 保留原 LK 转子滤波速度，rad/s，供诊断
+    float big_yaw_output_spd;   // MG6010 输出轴相对底盘角速度，rad/s，用于起步、回正和正常模式阻尼
     
 } Gimbal_Upload_Data_s;
 
@@ -248,4 +251,4 @@ typedef struct
 
 #pragma pack() // 开启字节对齐,结束前面的#pragma pack(1)
 
-#endif // !ROBOT_DEF_H 
+#endif // !ROBOT_DEF_H
